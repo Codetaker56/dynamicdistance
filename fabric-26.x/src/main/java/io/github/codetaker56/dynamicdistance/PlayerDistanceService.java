@@ -2,9 +2,7 @@ package io.github.codetaker56.dynamicdistance;
 
 import io.github.codetaker56.dynamicdistance.core.DistanceCalculator;
 import io.github.codetaker56.dynamicdistance.core.DistanceConfig;
-import net.minecraft.core.SectionPos;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.level.DistanceManager;
 import net.minecraft.server.level.ServerPlayer;
 
 import java.util.HashSet;
@@ -20,7 +18,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class PlayerDistanceService {
 
-    /** appliedSim sentinel: nothing applied yet, redirect should fall back to vanilla global. */
+    /** appliedSim sentinel: nothing applied yet, the chunk uses the vanilla global level. */
     static final int UNSET = Integer.MIN_VALUE;
 
     /** Per-player mutable state. Kept tiny; pruned once the player is offline (no UUID leak). */
@@ -49,11 +47,6 @@ public final class PlayerDistanceService {
         states.computeIfAbsent(player.getUUID(), k -> new State()).dirty = true;
     }
 
-    // Disconnect cleanup is handled by pruneOffline() in tick(), not a disconnect event.
-    // That guarantees a player's state (and cached simulation level) is still present while
-    // vanilla untracks them on the same tick, so the simulation ticket is removed at the
-    // matching level instead of leaking; the now-offline entry is pruned right after.
-
     // ---- called by mixins (hot path: keep cheap) ----
 
     /** Effective per-player view/chunk-send distance. When disabled, reports vanilla's own clamp. */
@@ -65,7 +58,7 @@ public final class PlayerDistanceService {
         return DistanceCalculator.effectiveView(requested, serverMax, override, cfg);
     }
 
-    /** Cached simulation distance for the redirect, or null to fall back to vanilla's global value. */
+    /** Cached simulation distance for the chunk, or null to fall back to vanilla's global value. */
     public Integer appliedSimulationDistance(ServerPlayer player) {
         State s = states.get(player.getUUID());
         if (s == null || s.appliedSim == UNSET) return null;
@@ -82,7 +75,7 @@ public final class PlayerDistanceService {
 
             if (!cfg.enabled) {
                 // Mod turned off: hand this player straight back to vanilla.
-                restoreSimulation(player);                              // custom sim ticket -> vanilla ticket
+                applySimulation(player, UNSET);
                 controller.dynamicdistance$refreshViewDistance(player); // view redirect returns vanilla now
                 State s = states.computeIfAbsent(player.getUUID(), k -> new State());
                 s.lastApplyTick = tick;
@@ -98,8 +91,6 @@ public final class PlayerDistanceService {
             // View distance: re-run vanilla tracking; the mixin's redirect now returns `view`.
             controller.dynamicdistance$refreshViewDistance(player);
 
-            // Simulation: swap the player's ticket level (remove-at-old, add-at-new) so the
-            // add/remove levels stay matched. See applySimulation for the co-located caveat.
             applySimulation(player, sim);
 
             State s = states.computeIfAbsent(player.getUUID(), k -> new State());
@@ -118,25 +109,11 @@ public final class PlayerDistanceService {
     private void applySimulation(ServerPlayer player, int newSim) {
         State s = states.computeIfAbsent(player.getUUID(), k -> new State());
         if (s.appliedSim == newSim) return;
-        DistanceManager dm = distanceManager(player);
-        SectionPos section = SectionPos.of(player);
-        // Remove the old contribution (redirect reads the still-old cached value)...
-        dm.removePlayer(section, player);
-        // ...flip the cache...
         s.appliedSim = newSim;
-        // ...then add the new contribution (redirect now reads the new value).
-        dm.addPlayer(section, player);
-    }
-
-    /** Put a player's simulation ticket back to vanilla's global level (remove custom, re-add vanilla). */
-    private void restoreSimulation(ServerPlayer player) {
-        State s = states.get(player.getUUID());
-        if (s == null || s.appliedSim == UNSET) return; // already vanilla
-        DistanceManager dm = distanceManager(player);
-        SectionPos section = SectionPos.of(player);
-        dm.removePlayer(section, player); // redirect reads the current (custom) cached level
-        s.appliedSim = UNSET;
-        dm.addPlayer(section, player);    // redirect now reads UNSET -> vanilla level
+        // Update the tracked chunk directly, without changing player membership or spawn tracking.
+        SimulationTicketController tickets = (SimulationTicketController) player.level().getChunkSource()
+                .chunkMap.getDistanceManager();
+        tickets.dynamicdistance$refreshSimulationTicket(player.getLastSectionPos().chunk().pack());
     }
 
     /** End-of-tick drain: prune offline players, then apply dirty ones whose cooldown has elapsed. */
@@ -222,9 +199,5 @@ public final class PlayerDistanceService {
 
     static DistanceController controller(ServerPlayer player) {
         return (DistanceController) player.level().getChunkSource().chunkMap;
-    }
-
-    static DistanceManager distanceManager(ServerPlayer player) {
-        return player.level().getChunkSource().chunkMap.getDistanceManager();
     }
 }
