@@ -1,55 +1,72 @@
 package io.github.codetaker56.dynamicdistance.mixin;
 
 import io.github.codetaker56.dynamicdistance.DynamicDistance;
+import io.github.codetaker56.dynamicdistance.SimulationTicketController;
+import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+import it.unimi.dsi.fastutil.objects.ObjectSet;
 import net.minecraft.core.SectionPos;
 import net.minecraft.server.level.ChunkLevel;
 import net.minecraft.server.level.DistanceManager;
 import net.minecraft.server.level.FullChunkStatus;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.level.Ticket;
+import net.minecraft.server.level.TicketType;
+import net.minecraft.world.level.TicketStorage;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Redirect;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-/**
- * 26.x (Mojang mappings): per-player simulation distance.
- * Verified identical in 26.1, 26.2 and 26.3-snapshot-4.
- *
- * addPlayer/removePlayer register each player's PLAYER_SIMULATION ticket at a single
- * GLOBAL level via getPlayerTicketLevel() (= ENTITY_TICKING_level - globalSim). We redirect
- * that call so each player contributes at their OWN derived level. Enter and leave both go
- * through this redirect and read the player's *cached* applied distance, so add and remove
- * levels stay matched for a player alone in a chunk (the normal case).
- *
- * ponytail: known ceiling - the simulation ticket is per-chunk, so two players sharing one
- * chunk with different sim distances collapse to the higher one (matches how ticking works:
- * a chunk ticks if any nearby player needs it). A distance change while co-located can also
- * leave one stale ticket in that chunk until it unloads. Rare, bounded, never affects view
- * distance. Upgrade path: manage a private per-(player,chunk) ticket instead of reusing vanilla's.
- */
+import java.util.List;
+
 @Mixin(DistanceManager.class)
-public abstract class DistanceManagerMixin {
+public abstract class DistanceManagerMixin implements SimulationTicketController {
+    @Shadow @Final private Long2ObjectMap<ObjectSet<ServerPlayer>> playersPerChunk;
+    @Shadow @Final private TicketStorage ticketStorage;
+    @Shadow private int getPlayerTicketLevel() { throw new AssertionError(); }
 
-    @Shadow protected abstract int getPlayerTicketLevel();
+    @Inject(method = {"addPlayer", "removePlayer"}, at = @At("RETURN"))
+    private void dynamicdistance$membershipChanged(SectionPos section, ServerPlayer player, CallbackInfo ci) {
+        dynamicdistance$refreshSimulationTicket(section.chunk().pack());
+    }
 
-    @Redirect(
-            method = {"addPlayer", "removePlayer"},
-            at = @At(value = "INVOKE",
-                    target = "Lnet/minecraft/server/level/DistanceManager;getPlayerTicketLevel()I"))
-    private int dynamicdistance$perPlayerSimulationLevel(DistanceManager self,
-                                                         SectionPos section, ServerPlayer player) {
-        // Driven purely by cached per-player state, NOT the enabled flag: when the mod is
-        // disabled the service restores each player (appliedSim -> UNSET), and null below
-        // falls back to vanilla. Gating on `enabled` here would make the restore's remove/add
-        // levels mismatch and leak a ticket.
-        try {
-            Integer distance = DynamicDistance.service().appliedSimulationDistance(player);
-            if (distance == null) return getPlayerTicketLevel(); // untracked / restored -> vanilla global
+    @Inject(method = "updateSimulationDistance", at = @At("RETURN"))
+    private void dynamicdistance$globalDistanceChanged(int distance, CallbackInfo ci) {
+        // Vanilla just replaced every player simulation ticket with the new global level.
+        for (long chunk : playersPerChunk.keySet()) {
+            dynamicdistance$refreshSimulationTicket(chunk);
+        }
+    }
+
+    @Override
+    public void dynamicdistance$refreshSimulationTicket(long chunk) {
+        ObjectSet<ServerPlayer> players = playersPerChunk.get(chunk);
+        int strongestLevel = Integer.MAX_VALUE;
+        if (players != null) {
             int base = ChunkLevel.byStatus(FullChunkStatus.ENTITY_TICKING);
-            return Math.max(0, base - distance);
-        } catch (Throwable t) {
-            DynamicDistance.logError("simulation-level calc failed", t);
-            return getPlayerTicketLevel();
+            for (ServerPlayer member : players) {
+                Integer applied = DynamicDistance.service().appliedSimulationDistance(member);
+                int level = applied == null ? getPlayerTicketLevel() : Math.max(0, base - applied);
+                strongestLevel = Math.min(strongestLevel, level);
+            }
+        }
+        // TicketStorage merges by (type, level). Keep one strongest player ticket per occupied chunk.
+        // Snapshot the list before editing it. Add the desired level first to avoid a transient gap.
+        List<Ticket> existing = List.copyOf(ticketStorage.getTickets(chunk));
+        if (players != null && !players.isEmpty()) {
+            int requiredLevel = strongestLevel;
+            boolean alreadyPresent = existing.stream().anyMatch(ticket ->
+                    ticket.getType() == TicketType.PLAYER_SIMULATION && ticket.getTicketLevel() == requiredLevel);
+            if (!alreadyPresent) {
+                ticketStorage.addTicket(chunk, new Ticket(TicketType.PLAYER_SIMULATION, requiredLevel));
+            }
+        }
+        for (Ticket ticket : existing) {
+            if (ticket.getType() == TicketType.PLAYER_SIMULATION && ticket.getTicketLevel() != strongestLevel) {
+                ticketStorage.removeTicket(chunk, ticket);
+            }
         }
     }
 }

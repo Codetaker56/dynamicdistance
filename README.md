@@ -50,14 +50,11 @@ simulation radius of *any* nearby player — ticking is per-chunk, not per-playe
 - Two players standing in the **same chunk** with different simulation distances collapse to
   the **higher** of the two for that chunk. This is correct (the chunk has to tick for the
   player who needs it) but it means simulation isn't perfectly isolated the way view distance is.
-- Changing a player's simulation distance while another player occupies the *exact same
-  chunk* can leave one stale simulation contribution in that chunk until it unloads. Rare,
-  bounded, self-clearing, and it never affects view distance.
-
-In the common case (players spread across different chunks), each player genuinely ticks at
-their own radius. If you need perfectly isolated per-player simulation, that requires
-managing a private per-(player, chunk) ticket instead of reusing vanilla's — noted as the
-upgrade path in the mixin.
+- On **26.x**, the shared chunk uses the largest simulation distance its current occupants
+  need. When a player moves, disconnects, or changes distance, the ticket updates to match
+  the remaining players. The last player leaving removes the ticket.
+- On **1.21.x**, changing simulation distance while another player occupies the same chunk
+  can leave a stale ticket until the chunk unloads.
 
 > "Effective chunk send distance" and "effective view distance" are the **same number** in
 > vanilla: one value drives both chunk tracking and chunk sending. The status command shows
